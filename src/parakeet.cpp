@@ -58,7 +58,9 @@
 #include <random>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -450,12 +452,17 @@ static bool parakeet_bind_redux_weights(parakeet_model& model, ggml_backend_t ba
     return true;
 }
 
-static bool parakeet_check_redux_encoder(const parakeet_model& model) {
+static bool parakeet_check_redux_encoder(const parakeet_model& model, ggml_backend_t backend) {
+    const auto device = ggml_backend_get_device(backend);
+    const bool cpu = core_cpu_backend::is_cpu(backend);
     size_t count = 0, bytes = 0;
     for (const auto& e : model.enc) {
         for (const auto* t : {e.ff1_l1_w, e.ff1_l2_w, e.ff2_l1_w, e.ff2_l2_w, e.attn_q_w, e.attn_k_w, e.attn_v_w,
                               e.attn_out_w, e.attn_pos_w, e.conv_pw1_w, e.conv_pw2_w}) {
-            if (!t || !t->buffer || t->type != GGML_TYPE_TQ1_G128 || !ggml_backend_buffer_is_host(t->buffer))
+            if (!t || !t->buffer || t->type != GGML_TYPE_TQ1_G128)
+                return false;
+            if (cpu ? !ggml_backend_buffer_is_host(t->buffer)
+                    : ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != device)
                 return false;
             ++count;
             bytes += ggml_nbytes(t);
@@ -463,7 +470,8 @@ static bool parakeet_check_redux_encoder(const parakeet_model& model) {
     }
     if (count != 264 || bytes != 132120576)
         return false;
-    fprintf(stderr, "parakeet: compact Redux CPU: %zu resident TQ1_G128 tensors, %zu packed bytes\n", count, bytes);
+    fprintf(stderr, "parakeet: compact Redux %s: %zu resident TQ1_G128 tensors, %zu packed bytes\n",
+            cpu ? "CPU" : ggml_backend_name(backend), count, bytes);
     return true;
 }
 #endif
@@ -1388,6 +1396,21 @@ static std::vector<float> parakeet_encode_mel(parakeet_context* ctx, const float
         return {};
     }
     int64_t t_comp_us = probe_time ? ggml_time_us() - t_comp0 : 0;
+
+#ifdef CRISPASR_COMPACT_REDUX
+    if (ctx->model.compact_redux && probe_time) {
+        int total = 0, device = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor* node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_TQ1_G128) {
+                ++total;
+                device += ggml_backend_sched_get_tensor_backend(ctx->sched, node) == ctx->backend;
+            }
+        }
+        fprintf(stderr, "parakeet: compact Redux packed matmuls: backend=%s device=%d total=%d\n",
+                ggml_backend_name(ctx->backend), device, total);
+    }
+#endif
 
     ggml_tensor* out = ggml_graph_get_tensor(gf, "enc_out");
     if (!out) {
@@ -3761,14 +3784,46 @@ static std::vector<parakeet_emitted_token> parakeet_ctc_decode(parakeet_context*
 // Backend selection
 // ===========================================================================
 
-static ggml_backend_t pick_backend() {
-    ggml_backend_t b = crispasr_init_gpu_backend();
-    return b ? b : core_cpu_backend::init();
+#if defined(CRISPASR_COMPACT_REDUX_VULKAN) || defined(CRISPASR_COMPACT_REDUX_CUDA) || \
+    defined(CRISPASR_COMPACT_REDUX_METAL) || defined(CRISPASR_COMPACT_REDUX_HEXAGON)
+static bool parakeet_supports_packed_redux(ggml_backend_dev_t device) {
+    namespace redux = core_parakeet_redux;
+    constexpr int64_t shapes[][2] = {{redux::width, redux::width}, {redux::width, 2 * redux::width},
+                                    {redux::width, redux::ffn}, {redux::ffn, redux::width}};
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
+        ggml_init({ggml_tensor_overhead() * 20, nullptr, true}), ggml_free);
+    if (!probe)
+        return false;
+    for (const auto& shape : shapes) {
+        auto* weights = ggml_new_tensor_2d(probe.get(), GGML_TYPE_TQ1_G128, shape[0], shape[1]);
+        for (int columns : {1, 64}) {
+            auto* input = ggml_new_tensor_2d(probe.get(), GGML_TYPE_F32, shape[0], columns);
+            if (!ggml_backend_dev_supports_op(device, ggml_mul_mat(probe.get(), weights, input)))
+                return false;
+        }
+    }
+    return true;
 }
 
-static ggml_backend_t pick_backend(bool use_gpu) {
-    return use_gpu ? pick_backend() : core_cpu_backend::init();
+static ggml_backend_t parakeet_try_redux_device(const char* registry, const std::string& preference) {
+    try {
+        const auto reg = ggml_backend_reg_by_name(registry);
+        if (reg) {
+            int index = crispasr_gpu_device_pref_storage();
+            for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                const auto dev = ggml_backend_reg_dev_get(reg, i);
+                if (ci_starts_with(ggml_backend_dev_name(dev), preference.c_str()) && index-- == 0)
+                    return parakeet_supports_packed_redux(dev) ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+            }
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "parakeet: %s initialization failed: %s\n", registry, e.what());
+    } catch (...) {
+        fprintf(stderr, "parakeet: %s initialization failed\n", registry);
+    }
+    return nullptr;
 }
+#endif
 
 // ===========================================================================
 // Public C API
@@ -3795,15 +3850,59 @@ extern "C" struct parakeet_context* parakeet_init_from_file(const char* path_mod
         core_gguf::free_metadata(meta);
     }
 #endif
-    ctx->backend = pick_backend(params.use_gpu && !ctx->model.compact_redux);
     ctx->backend_cpu = core_cpu_backend::init();
+    if (!ctx->backend_cpu) {
+        fprintf(stderr, "parakeet: no CPU backend available for the encoder scheduler\n");
+        parakeet_free(ctx);
+        return nullptr;
+    }
+    ctx->backend = params.use_gpu && !ctx->model.compact_redux ? crispasr_init_gpu_backend() : ctx->backend_cpu;
+#if defined(CRISPASR_COMPACT_REDUX_VULKAN) || defined(CRISPASR_COMPACT_REDUX_CUDA) || \
+    defined(CRISPASR_COMPACT_REDUX_METAL) || defined(CRISPASR_COMPACT_REDUX_HEXAGON)
+    if (ctx->model.compact_redux && params.use_gpu) {
+        auto pref = crispasr_get_gpu_backend_pref();
+        // Explicit opt-in keeps existing automatic compact Redux selection on CPU.
+        const char* registry = nullptr;
+#ifdef CRISPASR_COMPACT_REDUX_VULKAN
+        if (ci_starts_with(pref.c_str(), "vulkan"))
+            registry = "Vulkan";
+#endif
+#ifdef CRISPASR_COMPACT_REDUX_CUDA
+        if (ci_starts_with(pref.c_str(), "cuda"))
+            registry = "CUDA";
+#endif
+#ifdef CRISPASR_COMPACT_REDUX_METAL
+        if (ci_starts_with(pref.c_str(), "metal"))
+            pref.replace(0, 5, "MTL");
+        if (ci_starts_with(pref.c_str(), "mtl"))
+            registry = "MTL";
+#endif
+#ifdef CRISPASR_COMPACT_REDUX_HEXAGON
+        if (ci_starts_with(pref.c_str(), "hexagon"))
+            pref.replace(0, 7, "HTP");
+        if (ci_starts_with(pref.c_str(), "htp")) {
+            // A Hexagon supports_op query starts FastRPC; a disabled packed route must not start it.
+            const char* allow = crispasr_env::get("GGML_HEXAGON_TQ1_G128");
+            if (allow && std::strcmp(allow, "1") == 0)
+                registry = "HTP";
+        }
+#endif
+        if (registry) {
+            if (auto* candidate = parakeet_try_redux_device(registry, pref)) {
+                ctx->backend = candidate;
+            } else {
+                fprintf(stderr, "parakeet: %s cannot run both packed Redux matrix paths; using CPU\n", registry);
+            }
+        }
+    }
+#endif
     if (!ctx->backend)
         ctx->backend = ctx->backend_cpu;
 
     // Apply the public thread parameter to both CPU instances, including the
     // scheduler fallback when the selected backend is a GPU.
     core_cpu_backend::set_n_threads(ctx->backend_cpu, ctx->n_threads);
-    if (core_cpu_backend::is_cpu(ctx->backend))
+    if (ctx->backend != ctx->backend_cpu && core_cpu_backend::is_cpu(ctx->backend))
         core_cpu_backend::set_n_threads(ctx->backend, ctx->n_threads);
 
     // CPU-only experiment: let the scheduler route supported encoder matmuls
@@ -3832,6 +3931,14 @@ extern "C" struct parakeet_context* parakeet_init_from_file(const char* path_mod
     }
 
     if (!parakeet_load_model(ctx->model, ctx->vocab, path_model, ctx->backend)) {
+#ifdef CRISPASR_COMPACT_REDUX
+        if (ctx->model.compact_redux && !core_cpu_backend::is_cpu(ctx->backend)) {
+            fprintf(stderr, "parakeet: compact Redux %s model load failed; retrying on CPU\n", ggml_backend_name(ctx->backend));
+            parakeet_free(ctx);
+            params.use_gpu = false;
+            return parakeet_init_from_file(path_model, params);
+        }
+#endif
         fprintf(stderr, "parakeet: failed to load '%s'\n", path_model);
         parakeet_free(ctx);
         return nullptr;
@@ -3866,8 +3973,8 @@ extern "C" struct parakeet_context* parakeet_init_from_file(const char* path_mod
         core_conformer::fuse_qkv(layers, ctx->backend, m.qkv_fused, "parakeet");
     }
 #ifdef CRISPASR_COMPACT_REDUX
-    if (ctx->model.compact_redux && !parakeet_check_redux_encoder(ctx->model)) {
-        fprintf(stderr, "parakeet: compact Redux encoder did not retain its packed CPU layout\n");
+    if (ctx->model.compact_redux && !parakeet_check_redux_encoder(ctx->model, ctx->backend)) {
+        fprintf(stderr, "parakeet: compact Redux encoder did not retain its packed layout\n");
         parakeet_free(ctx);
         return nullptr;
     }

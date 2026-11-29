@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the exact compact Redux GGUF through the Windows CrispASR C session ABI."""
+"""Exercise the exact compact Redux GGUF through the CrispASR C session ABI."""
 
 import argparse
 import ctypes as ct
@@ -19,6 +19,14 @@ MODEL_SHA256 = "74f43ba852479e86e29df92cdbc89aa8215c7e8070f711be424ff466415b6184
 MODEL_BYTES = 159_121_504
 EXPECTED = "and so my fellow americans ask not what your country can do for you ask what you can do for your country"
 PACKED_WITNESS = b"264 resident TQ1_G128 tensors, 132120576 packed bytes"
+DEVICE_NAMES = {"vulkan": rb"Vulkan\d+", "cuda": rb"CUDA\d+", "metal": rb"MTL\d+", "hexagon": rb"HTP\d+(?::\d+)?"}
+CPU_RESIDENCY = b"compact Redux CPU: " + PACKED_WITNESS
+CPU_PLACEMENT = b"compact Redux packed matmuls: backend=CPU device=264 total=264"
+
+
+def has_device_placement(log, gpu_backend):
+    return re.search(rb"compact Redux packed matmuls: backend=" + DEVICE_NAMES[gpu_backend] +
+                     rb" device=264 total=264\b", log)
 
 
 def normalized(text):
@@ -32,7 +40,7 @@ def bind(lib, name, returns, *args):
     return fn
 
 
-def exercise(library, model, wav):
+def exercise(library, model, wav, gpu_backend):
     with model.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if model.stat().st_size != MODEL_BYTES or digest != MODEL_SHA256:
@@ -52,6 +60,8 @@ def exercise(library, model, wav):
         text = bind(lib, "session_result_segment_text", string, ptr, integer)
         t0 = bind(lib, "session_result_segment_t0", ct.c_int64, ptr, integer)
         t1 = bind(lib, "session_result_segment_t1", ct.c_int64, ptr, integer)
+        if gpu_backend:
+            bind(lib, "set_gpu_backend", None, string)(gpu_backend.encode())
 
         model_path = os.fsencode(model)
         backend = ct.create_string_buffer(64)
@@ -161,8 +171,10 @@ def check_schema_guards(detect, open_explicit, close_session, model):
                 raise ValueError(f"{path.name} opened through an unsupported {route.decode()} route")
 
 
-def check_cli(cli, model, wav, env):
+def check_cli(cli, model, wav, env, gpu_backend, expect_cpu):
     base = [str(cli), "-t", "4", "-m", str(model), "-f", str(wav), "-l", "en"]
+    if gpu_backend:
+        base += ["--gpu-backend", gpu_backend]
     wrong = subprocess.run(base + ["--backend", "phonon2"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=120)
     if wrong.returncode == 0 or PACKED_WITNESS in wrong.stderr:
@@ -175,6 +187,10 @@ def check_cli(cli, model, wav, env):
         )
         if run.returncode or PACKED_WITNESS not in run.stderr:
             raise ValueError(f"CLI failed or did not retain packed weights: {run.stderr.decode(errors='replace')}")
+        if expect_cpu and CPU_RESIDENCY not in run.stderr:
+            raise ValueError("CLI did not retain the packed encoder on CPU")
+        if gpu_backend in DEVICE_NAMES and not expect_cpu and not has_device_placement(run.stderr, gpu_backend):
+            raise ValueError(f"CLI did not run all packed projections on {gpu_backend}: {run.stderr.decode(errors='replace')}")
         segments = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))["transcription"]
         if normalized(" ".join(s["text"] for s in segments)) != EXPECTED:
             raise ValueError("CLI JFK lexical transcript mismatch")
@@ -184,16 +200,35 @@ def check_cli(cli, model, wav, env):
         print(json.dumps({"cli_segments_ms": times}))
 
 
+def check_encoder(probe, model, wav, env, gpu_backend, expect_cpu):
+    run = subprocess.run([str(probe), str(model), str(wav), gpu_backend], env=env, capture_output=True, timeout=180)
+    _, marker, candidate = run.stderr.partition(b"encoder-parity: candidate")
+    sys.stdout.buffer.write(run.stdout)
+    if run.returncode or not marker or PACKED_WITNESS not in candidate:
+        raise ValueError(f"Encoder parity check failed: {run.stderr.decode(errors='replace')}")
+    if expect_cpu or gpu_backend == "cpu":
+        if CPU_RESIDENCY not in candidate or CPU_PLACEMENT not in candidate:
+            raise ValueError("Encoder parity candidate did not retain and run all packed projections on CPU")
+    elif not has_device_placement(candidate, gpu_backend):
+        raise ValueError(f"Encoder parity candidate did not run all packed projections on {gpu_backend}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--wav", type=Path, default=Path(__file__).resolve().parents[1] / "samples/jfk.wav")
     parser.add_argument("--cli", type=Path)
+    parser.add_argument("--encoder-probe", type=Path, help="also compare full CPU and candidate encoder outputs")
+    parser.add_argument("--gpu-backend", choices=("cpu", *DEVICE_NAMES))
+    parser.add_argument("--expect-cpu", action="store_true", help="require CPU residency even when an accelerator is requested")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.encoder_probe and not args.gpu_backend:
+        parser.error("--encoder-probe requires an explicit --gpu-backend")
     if not args.worker:
-        env = {**os.environ, "CRISPASR_PARAKEET_FFN": "blas", "CRISPASR_FC_FUSED_QKV": "1"}
+        env = {**os.environ, "CRISPASR_PARAKEET_FFN": "blas", "CRISPASR_FC_FUSED_QKV": "1",
+               "CRISPASR_PARAKEET_ENC_PROBE": "1"}
         run = subprocess.run([sys.executable, __file__, *sys.argv[1:], "--worker"], env=env, capture_output=True,
                              timeout=120)
         sys.stdout.buffer.write(run.stdout)
@@ -203,15 +238,24 @@ def main():
         if PACKED_WITNESS not in run.stderr:
             print("No evidence that the compact Redux encoder remained packed", file=sys.stderr)
             return 1
-        if args.cli:
-            try:
-                check_cli(args.cli.resolve(), args.model.resolve(), args.wav.resolve(), env)
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                print(exc, file=sys.stderr)
-                return 1
+        if args.expect_cpu and CPU_RESIDENCY not in run.stderr:
+            print("C session did not retain the packed encoder on CPU", file=sys.stderr)
+            return 1
+        if args.gpu_backend in DEVICE_NAMES and not args.expect_cpu and not has_device_placement(run.stderr, args.gpu_backend):
+            print(f"C session did not run all packed projections on {args.gpu_backend}", file=sys.stderr)
+            return 1
+        try:
+            if args.cli:
+                check_cli(args.cli.resolve(), args.model.resolve(), args.wav.resolve(), env, args.gpu_backend, args.expect_cpu)
+            if args.encoder_probe:
+                check_encoder(args.encoder_probe.resolve(), args.model.resolve(), args.wav.resolve(), env,
+                              args.gpu_backend, args.expect_cpu)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(exc, file=sys.stderr)
+            return 1
         return 0
     try:
-        exercise(args.library.resolve(), args.model.resolve(), args.wav.resolve())
+        exercise(args.library.resolve(), args.model.resolve(), args.wav.resolve(), args.gpu_backend)
     except (OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1

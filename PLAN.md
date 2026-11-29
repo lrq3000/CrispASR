@@ -4,6 +4,14 @@ Windows x64 CPU draft implemented on `feat/compact-redux-tq1-g128`: the original
 
 Portability follow-up on the same branch: matching dynamic CPU modules and the Arm NEON kernel are implemented. See [qualification and toolchain status](docs/compact-redux-portability.md), [design](docs/superpowers/specs/2026-11-28-compact-redux-portability-design.md), and [remaining plan](docs/superpowers/plans/2026-11-28-compact-redux-portability.md).
 
+Vulkan follow-up claimed on the same branch after the CPU integration. See the [packed Vulkan plan](docs/superpowers/plans/2026-11-29-compact-redux-vulkan.md); shader verification and actual device offload are separate gates.
+
+CUDA, Metal, and Qualcomm Hexagon follow-up: [packed accelerator plan](docs/superpowers/plans/2026-11-29-compact-redux-accelerators.md). Keep independent implementation, compilation, and hardware acceptance evidence for each backend.
+
+Hexagon v73 emulation completed: both packed arithmetic oracles passed in QEMU with 128-byte HVX. See [replay and evidence](docs/compact-redux-portability.md#replay-the-emulated-hexagon-witness). Native qualification remains in the accelerator plan.
+
+Metal Windows compilation completed: Apple Metal Developer Tools 6.2 compiled the staged shader for macOS 14.0 and linked both packed entry points after the decoder linkage fix. [The Metal qualification notes](docs/compact-redux-portability.md#offline-compilation-and-compatibility-layers) record the exact artifacts and the separate translation and native runtime checks.
+
 ### Silero VAD v6.3 — now the `--vad` default (2026-11-27)
 
 `-vm silero-v6.3` downloads `ggml-silero-v6.3.0.bin` from cstr/silero-vad-GGUF
